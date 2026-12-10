@@ -1,0 +1,353 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<!--
+  Briefly browser bridge (a Streamlit custom component with no visible UI of its own).
+
+  1. Session cookie: sets / clears the "stay signed in" cookie on the app's own page, and reports an existing
+     cookie back to Python on older Streamlit versions that lack st.context.cookies.
+  2. Sticky note: draws a floating, draggable, resizable note on the app page (outside Streamlit's layout, so
+     it can be moved anywhere on screen), and can pop it out into an always-on-top Document Picture-in-Picture
+     window (Chrome / Edge 116+), falling back to video Picture-in-Picture or a small pop-out window.
+     Edits in either place stay in sync and are saved through Streamlit.
+
+  It talks to Streamlit with the documented component messages (componentReady / render / setComponentValue /
+  setFrameHeight), so no build step or npm package is needed.
+-->
+</head>
+<body style="margin:0">
+<script>
+(function () {
+  "use strict";
+  var lastArgs = null;
+
+  function post(type, data) {
+    window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type: type }, data || {}), "*");
+  }
+  function setValue(v) { post("streamlit:setComponentValue", { value: v, dataType: "json" }); }
+
+  // The Streamlit page that contains this iframe (same origin: components are served by the app server).
+  var host = window.parent;
+  var hostDoc;
+  try { hostDoc = host.document; } catch (e) { hostDoc = null; }
+
+  // ------------------------------------------------------------------ cookie
+  function handleCookie(c) {
+    if (!c || !hostDoc) return;
+    var secure = host.location.protocol === "https:" ? "; Secure" : "";
+    try {
+      if (c.op === "set" && c.value) {
+        hostDoc.cookie = c.name + "=" + encodeURIComponent(c.value) + "; expires=" + c.expires +
+          "; path=/; SameSite=Lax" + secure;
+      } else if (c.op === "clear") {
+        hostDoc.cookie = c.name + "=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/; SameSite=Lax" + secure;
+      } else if (c.op === "read" && !c.done) {
+        var m = hostDoc.cookie.match(new RegExp("(?:^|; )" + c.name + "=([^;]*)"));
+        setValue({ type: "cookie", token: m ? decodeURIComponent(m[1]) : "", nonce: Date.now() });
+      }
+    } catch (e) { /* cookies blocked: the user simply signs in again next time */ }
+  }
+
+  // ------------------------------------------------------------------ sticky note controller
+  // The controller lives in the HOST page (injected <script>), so the note and its pop-out keep working even
+  // when Streamlit re-creates this iframe. Each new iframe registers itself as the "sender" for saves.
+  var CONTROLLER = function () {
+    if (window.__brieflySticky) return;
+    var C = { el: null, ta: null, pip: null, pipTa: null, pipKind: "", state: { text: "", ts: 0 }, args: null,
+              send: null, timer: null, msg: "" };
+    window.__brieflySticky = C;
+    var LS = "briefly_sticky_";
+    function lsGet(k) { try { return JSON.parse(localStorage.getItem(LS + k) || "null"); } catch (e) { return null; } }
+    function lsSet(k, v) { try { localStorage.setItem(LS + k, JSON.stringify(v)); } catch (e) {} }
+    function lsDel(k) { try { localStorage.removeItem(LS + k); } catch (e) {} }
+    function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, function (ch) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]; }); }
+
+    var CSS =
+      ".bst-note{position:fixed;z-index:2147483000;background:#ffe36e;color:#3a3000;border-radius:6px 6px 18px 6px;" +
+      "box-shadow:0 12px 28px rgba(0,0,0,.35);display:flex;flex-direction:column;min-width:220px;min-height:180px;" +
+      "max-width:96vw;max-height:92vh;resize:both;overflow:hidden;font:14px/1.4 'Segoe Print','Bradley Hand','Comic Sans MS',cursive}" +
+      ".bst-head{display:flex;align-items:center;gap:6px;padding:8px 8px 6px 12px;cursor:move;user-select:none;touch-action:none;" +
+      "background:rgba(0,0,0,.06);border-radius:6px 6px 0 0;font-weight:700}" +
+      ".bst-title{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}" +
+      ".bst-btn{border:0;background:rgba(0,0,0,.08);color:#3a3000;border-radius:8px;min-width:30px;height:30px;font-size:15px;" +
+      "cursor:pointer;font-weight:700;display:grid;place-items:center;padding:0 7px}" +
+      ".bst-btn:hover,.bst-btn:focus-visible{background:rgba(0,0,0,.18);outline:2px solid #7a5c00;outline-offset:1px}" +
+      ".bst-body{flex:1;display:flex;flex-direction:column;padding:6px 12px 12px;gap:6px;min-height:0}" +
+      ".bst-due{font-weight:700}.bst-list{margin:0;padding-left:18px;font-size:13px}.bst-list li{margin:2px 0}" +
+      ".bst-ta{flex:1;min-height:70px;width:100%;box-sizing:border-box;border:1px dashed rgba(58,48,0,.45);" +
+      "background:rgba(255,255,255,.35);color:#3a3000;border-radius:8px;padding:6px 8px;font:inherit;resize:none}" +
+      ".bst-ta:focus{outline:2px solid #7a5c00;background:rgba(255,255,255,.55)}" +
+      ".bst-foot{font:12px/1.3 system-ui,sans-serif;color:#5a4a00;min-height:14px}" +
+      ".bst-pipwin{margin:0;height:100vh;box-sizing:border-box}" +
+      ".bst-pipwin .bst-note{position:static;width:100%;height:100%;max-width:none;max-height:none;resize:none;border-radius:0;box-shadow:none}" +
+      ".bst-pipwin .bst-head{cursor:default}";
+
+    function ensureStyle(doc) {
+      if (doc.getElementById("bst-style")) return;
+      var st = doc.createElement("style"); st.id = "bst-style"; st.textContent = CSS; doc.head.appendChild(st);
+    }
+
+    function infoHtml(a) {
+      var tasks = (a.next || []).map(function (t) { return "<li>" + esc(t) + "</li>"; }).join("");
+      return (a.due ? '<div class="bst-due">Due ' + esc(a.due) + "</div>" : "") +
+        (tasks ? '<div style="font-weight:700;font-size:13px">Next up</div><ol class="bst-list">' + tasks + "</ol>" : "");
+    }
+    function inner(a, pip) {
+      return '<div class="bst-head" role="toolbar" aria-label="Sticky note">' +
+        '<span class="bst-title">📌 ' + esc(a.title) + "</span>" +
+        (pip ? "" : '<button class="bst-btn bst-pop" title="Pop out: keep on top of other windows and tabs" aria-label="Pop out sticky note">↗</button>') +
+        '<button class="bst-btn bst-x" title="Close" aria-label="Close sticky note">✕</button></div>' +
+        '<div class="bst-body"><div class="bst-info">' + infoHtml(a) + "</div>" +
+        '<textarea class="bst-ta" aria-label="My sticky note" placeholder="Type a reminder… it saves automatically"></textarea>' +
+        '<div class="bst-foot" aria-live="polite"></div></div>';
+    }
+
+    function setFoot(t) {
+      C.msg = t || "";
+      [C.el, C.pip && C.pip.document && C.pip.document.querySelector(".bst-note")].forEach(function (n) {
+        if (n) { var f = n.querySelector(".bst-foot"); if (f) f.textContent = C.msg; }
+      });
+    }
+
+    function onEdit(text, from) {
+      C.state = { text: text, ts: Date.now() };
+      if (from !== C.ta && C.ta && C.ta.value !== text) C.ta.value = text;
+      if (from !== C.pipTa && C.pipTa && C.pipTa.value !== text) C.pipTa.value = text;
+      if (C.pipKind === "video") drawCanvas();
+      if (C.args) lsSet("pending_" + C.args.aid, C.state);
+      setFoot("Saving…");
+      clearTimeout(C.timer);
+      C.timer = setTimeout(flush, 700);
+    }
+
+    function flush() {
+      if (!C.args) return;
+      var p = lsGet("pending_" + C.args.aid);
+      if (!p) return;
+      if (C.send) { C.send({ type: "save", aid: C.args.aid, text: p.text, ts: p.ts }); setFoot("Saved"); }
+      else setFoot("Saved on this device; it will sync when Briefly is open.");
+    }
+
+    function wire(root, isPip) {
+      var ta = root.querySelector(".bst-ta");
+      ta.value = C.state.text;
+      ta.addEventListener("input", function () { onEdit(ta.value, ta); });
+      root.querySelector(".bst-x").addEventListener("click", function () {
+        if (isPip) { closePip(); } else { closeAll(true); }
+      });
+      var pop = root.querySelector(".bst-pop");
+      if (pop) pop.addEventListener("click", function () { popOut(); });
+      return ta;
+    }
+
+    // ---------------- in-app floating note (drag + resize, position remembered)
+    function place(el) {
+      var pos = lsGet("pos") || {};
+      var w = Math.min(pos.w || 270, window.innerWidth - 16), h = Math.min(pos.h || 300, window.innerHeight - 16);
+      el.style.width = w + "px"; el.style.height = h + "px";
+      var x = pos.x != null ? pos.x : window.innerWidth - w - 24, y = pos.y != null ? pos.y : 120;
+      el.style.left = Math.max(4, Math.min(x, window.innerWidth - 60)) + "px";
+      el.style.top = Math.max(4, Math.min(y, window.innerHeight - 40)) + "px";
+    }
+    function savePos() {
+      if (!C.el) return;
+      var r = C.el.getBoundingClientRect();
+      lsSet("pos", { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) });
+    }
+    function makeDraggable(el) {
+      var head = el.querySelector(".bst-head"), sx = 0, sy = 0, ox = 0, oy = 0, drag = false;
+      head.addEventListener("pointerdown", function (e) {
+        if (e.target.closest(".bst-btn")) return;
+        drag = true; sx = e.clientX; sy = e.clientY;
+        var r = el.getBoundingClientRect(); ox = r.left; oy = r.top;
+        head.setPointerCapture(e.pointerId); e.preventDefault();
+      });
+      head.addEventListener("pointermove", function (e) {
+        if (!drag) return;
+        var nx = Math.max(-el.offsetWidth + 60, Math.min(window.innerWidth - 60, ox + e.clientX - sx));
+        var ny = Math.max(0, Math.min(window.innerHeight - 36, oy + e.clientY - sy));
+        el.style.left = nx + "px"; el.style.top = ny + "px";
+      });
+      function end() { if (drag) { drag = false; savePos(); } }
+      head.addEventListener("pointerup", end); head.addEventListener("pointercancel", end);
+      // keyboard: arrow keys move the note when the header has focus
+      head.tabIndex = 0;
+      head.addEventListener("keydown", function (e) {
+        var step = e.shiftKey ? 40 : 10, r = el.getBoundingClientRect(), dx = 0, dy = 0;
+        if (e.key === "ArrowLeft") dx = -step; else if (e.key === "ArrowRight") dx = step;
+        else if (e.key === "ArrowUp") dy = -step; else if (e.key === "ArrowDown") dy = step; else return;
+        e.preventDefault(); el.style.left = (r.left + dx) + "px"; el.style.top = (r.top + dy) + "px"; savePos();
+      });
+      if (window.ResizeObserver) new ResizeObserver(function () { savePos(); }).observe(el);
+    }
+
+    function render(a) {
+      ensureStyle(document);
+      if (!C.el) {
+        var el = document.createElement("div");
+        el.className = "bst-note"; el.id = "briefly-sticky"; el.setAttribute("role", "note");
+        el.innerHTML = inner(a, false);
+        document.body.appendChild(el);
+        C.el = el; C.ta = wire(el, false); place(el); makeDraggable(el);
+      } else {
+        // refresh title, due date and task list only; the textarea is never touched (keeps focus and caret)
+        var t = C.el.querySelector(".bst-title"); if (t) t.textContent = "📌 " + a.title;
+        var info = C.el.querySelector(".bst-info"), html = infoHtml(a);
+        if (info && info.innerHTML !== html) info.innerHTML = html;
+      }
+      if (C.ta && document.activeElement !== C.ta && C.ta.value !== C.state.text) C.ta.value = C.state.text;
+      if (C.pip && !C.pip.closed) refreshPip(a);
+      setFoot(C.msg);
+    }
+
+    function closeAll(notify) {
+      closePip();
+      if (C.el) { C.el.remove(); C.el = null; C.ta = null; }
+      if (notify && C.send && C.args) C.send({ type: "close", aid: C.args.aid, nonce: Date.now() });
+    }
+
+    // ---------------- pop out: Document PiP -> video PiP -> pop-out window
+    function topWindow() {
+      var w = window;
+      try { while (w.parent && w.parent !== w && w.parent.document) w = w.parent; } catch (e) {}
+      return w;
+    }
+    function buildIn(win, kind) {
+      var d = win.document;
+      d.title = "Briefly sticky note";
+      ensureStyle(d);
+      d.body.className = "bst-pipwin";
+      d.body.innerHTML = '<div class="bst-note">' + inner(C.args, true) + "</div>";
+      C.pip = win; C.pipKind = kind;
+      C.pipTa = wire(d.body.querySelector(".bst-note"), true);
+      win.addEventListener("pagehide", function () { if (C.pip === win) { C.pip = null; C.pipTa = null; C.pipKind = ""; } });
+    }
+    function refreshPip(a) {
+      if (C.pipKind === "video") { drawCanvas(); return; }
+      var d = C.pip.document, note = d.querySelector(".bst-note");
+      if (!note) return;
+      var t = note.querySelector(".bst-title"); if (t) t.textContent = "📌 " + a.title;
+      var info = note.querySelector(".bst-info"), html = infoHtml(a);
+      if (info && info.innerHTML !== html) info.innerHTML = html;
+      if (C.pipTa && d.activeElement !== C.pipTa && C.pipTa.value !== C.state.text) C.pipTa.value = C.state.text;
+    }
+    function closePip() {
+      try {
+        if (C.pipKind === "video" && document.pictureInPictureElement) document.exitPictureInPicture();
+        else if (C.pip && !C.pip.closed) C.pip.close();
+      } catch (e) {}
+      C.pip = null; C.pipTa = null; C.pipKind = "";
+    }
+
+    var canvas = null, video = null;
+    function drawCanvas() {
+      if (!canvas || !C.args) return;
+      var g = canvas.getContext("2d"), W = canvas.width, H = canvas.height, y = 34;
+      g.fillStyle = "#ffe36e"; g.fillRect(0, 0, W, H);
+      g.fillStyle = "#3a3000"; g.font = "bold 20px sans-serif"; g.fillText("📌 " + C.args.title, 14, y);
+      g.font = "16px sans-serif";
+      function wrap(t, bold) {
+        g.font = (bold ? "bold " : "") + "16px sans-serif";
+        var words = String(t).split(/\s+/), line = "";
+        words.forEach(function (w) {
+          var test = line ? line + " " + w : w;
+          if (g.measureText(test).width > W - 28) { y += 22; g.fillText(line, 14, y); line = w; } else line = test;
+        });
+        y += 22; g.fillText(line, 14, y);
+      }
+      if (C.args.due) wrap("Due " + C.args.due, true);
+      (C.args.next || []).forEach(function (t, i) { wrap((i + 1) + ". " + t); });
+      if (C.state.text) { y += 8; C.state.text.split("\n").forEach(function (l) { wrap(l); }); }
+    }
+    function videoPip() {
+      canvas = document.createElement("canvas"); canvas.width = 420; canvas.height = 420; drawCanvas();
+      video = document.createElement("video"); video.muted = true; video.playsInline = true;
+      video.srcObject = canvas.captureStream(2);
+      video.style.cssText = "position:fixed;width:1px;height:1px;opacity:0;pointer-events:none";
+      document.body.appendChild(video);
+      return video.play().then(function () { return video.requestPictureInPicture(); }).then(function () {
+        C.pipKind = "video"; C.pip = null;
+        setInterval(drawCanvas, 1000);
+        setFoot("Pinned on top as a picture (read-only). Edit here in Briefly; it updates live.");
+        video.addEventListener("leavepictureinpicture", function () { C.pipKind = ""; });
+      });
+    }
+
+    function popOut() {
+      var top = topWindow();
+      if (C.pip && !C.pip.closed) { try { C.pip.focus(); } catch (e) {} return; }
+      if ("documentPictureInPicture" in top) {
+        top.documentPictureInPicture.requestWindow({ width: 320, height: 380 }).then(function (pw) {
+          buildIn(pw, "doc");
+          setFoot("Popped out: it stays on top of other tabs and windows. Drag its title bar to move it, drag an edge to resize.");
+        }).catch(function () { fallback(); });
+        return;
+      }
+      fallback();
+    }
+    function fallback() {
+      var support = "Always-on-top notes need Chrome or Edge 116 or newer (Document Picture-in-Picture). ";
+      if (document.pictureInPictureEnabled && HTMLCanvasElement.prototype.captureStream) {
+        videoPip().catch(function () { popupWindow(support); });
+        return;
+      }
+      popupWindow(support);
+    }
+    function popupWindow(support) {
+      var w = null;
+      try { w = window.open("", "briefly_sticky", "popup=yes,width=340,height=420"); } catch (e) {}
+      if (!w) { setFoot(support + "Your browser also blocked the pop-out window; allow pop-ups for this site and try again."); return; }
+      buildIn(w, "window");
+      setFoot(support + "Opened in a small window instead; it may go behind other windows.");
+    }
+
+    C.update = function (a, sender) {
+      C.send = sender;
+      var prev = C.args; C.args = a;
+      if (!prev || prev.aid !== a.aid) {
+        C.state = { text: a.text || "", ts: a.ts || 0 };
+        var p = lsGet("pending_" + a.aid);
+        if (p && p.ts > (a.ts || 0)) { C.state = p; setTimeout(flush, 50); }
+      } else if ((a.ts || 0) > C.state.ts) {
+        C.state = { text: a.text || "", ts: a.ts };       // newer text saved from another device / tab
+      }
+      var p2 = lsGet("pending_" + a.aid);
+      if (p2 && (a.ts || 0) >= p2.ts) lsDel("pending_" + a.aid);  // server has it
+      if (a.open) render(a); else closeAll(false);
+    };
+    C.close = function () { closeAll(false); };
+  };
+
+  function installController() {
+    if (!hostDoc) return false;
+    if (host.__brieflySticky) return true;
+    var s = hostDoc.createElement("script");
+    s.textContent = "(" + CONTROLLER.toString() + ")();";
+    hostDoc.head.appendChild(s);
+    return !!host.__brieflySticky;
+  }
+
+  function handleSticky(a) {
+    if (!a) { if (host.__brieflySticky) host.__brieflySticky.close(); return; }
+    if (!installController()) return;
+    host.__brieflySticky.update(a, function (v) { setValue(v); });
+  }
+
+  // ------------------------------------------------------------------ Streamlit protocol
+  window.addEventListener("message", function (ev) {
+    var d = ev.data;
+    if (!d || d.type !== "streamlit:render") return;
+    var args = d.args || {};
+    lastArgs = args;
+    post("streamlit:setFrameHeight", { height: 0 });
+    handleCookie(args.cookie);
+    handleSticky(args.sticky);
+  });
+  post("streamlit:componentReady", { apiVersion: 1 });
+  post("streamlit:setFrameHeight", { height: 0 });
+})();
+</script>
+</body>
+</html>
